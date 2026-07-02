@@ -1,0 +1,22 @@
+{
+    # Configure the embedded Tailscale node "nextcloud"
+    tailscale {
+        auth_key {env.TS_AUTHKEY}
+    }
+}
+
+{$NC_DOMAIN} {
+    # Listen on the embedded Tailscale node's tailnet IP (not just the container interfaces)
+    bind tailscale/{env.TS_HOSTNAME}
+
+    # Use Tailscale's built-in CA to issue TLS certs for the .ts.net domain
+    tls {
+        get_certificate tailscale
+    }
+
+    # Route all traffic starting with /grafana to the Grafana container (service name)
+    reverse_proxy /grafana/* grafana:3000
+
+    # Route all other traffic to the Nextcloud container
+    reverse_proxy * nextcloud-app:80
+}

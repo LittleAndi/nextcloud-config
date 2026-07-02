@@ -1,0 +1,81 @@
+services:
+  # --- CADDY + TAILSCALE LAYER (combined) ---
+  # ghcr.io/tailscale/caddy-tailscale bundles Tailscale into Caddy itself,
+  # so it connects to Tailscale directly and gets TLS certs from Tailscale's CA.
+  caddy-proxy:
+    image: ghcr.io/tailscale/caddy-tailscale:main
+    container_name: caddy-proxy
+    restart: unless-stopped
+    hostname: ${TS_HOSTNAME}
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY}
+      - TS_HOSTNAME=${TS_HOSTNAME}
+      - NC_DOMAIN=${NC_DOMAIN} # Consumed by the Caddyfile via {$NC_DOMAIN}
+    volumes:
+      - ${DATA_ROOT}/config/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      # /config holds the embedded Tailscale node identity (tsnet state at
+      # /config/tsnet-caddy-<host>). MUST persist, or every recreate re-logs in
+      # and burns the auth key. (The plugin ignores TS_STATE_DIR.)
+      - caddy-config:/config
+    cap_add:
+      - net_admin
+      - net_raw
+
+  # --- DATABASE LAYER: MARIADB ---
+  nextcloud-db:
+    image: mariadb:11.4
+    container_name: nextcloud-db
+    command: --transaction-isolation=READ-COMMITTED --log-bin=binlog --binlog-format=ROW
+    restart: unless-stopped
+    volumes:
+      # Maps MariaDB data to <DATA_ROOT>/db
+      - ${DATA_ROOT}/db:/var/lib/mysql:Z
+    environment:
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD}
+      - MYSQL_DATABASE=${MYSQL_DATABASE}
+      - MYSQL_USER=${MYSQL_USER}
+
+  # --- APPLICATION LAYER: NEXTCLOUD ---
+  nextcloud-app:
+    image: nextcloud:34-apache
+    container_name: nextcloud-app
+    restart: unless-stopped
+    # CRITICAL: This links Nextcloud's network stack directly into Tailscale (not needed with Caddy)
+    #network_mode: service:tailscale
+    #userns_mode: "keep-id" # <--- Forces Podman to map your Windows WSL user identity 1:1 inside the container
+    depends_on:
+      - nextcloud-db
+    volumes:
+      # Maps Nextcloud files to <DATA_ROOT>/data
+      - ${DATA_ROOT}/data:/var/www/html:Z
+    environment:
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD}
+      - MYSQL_DATABASE=${MYSQL_DATABASE}
+      - MYSQL_USER=${MYSQL_USER}
+      - MYSQL_HOST=nextcloud-db # Service name on the compose network; not a secret
+
+      - NEXTCLOUD_TRUSTED_DOMAINS=${NC_DOMAIN} # Tells Nextcloud to allow connections hitting your specific Tailscale URL
+      - TRUSTED_PROXIES=10.0.0.0/8 # Tells Nextcloud to trust Caddy (Podman networks live in 10.x, not Docker's 172.16/12)
+      - OVERWRITEHOST=${NC_DOMAIN} # Forces Nextcloud to use the correct public hostname
+      - OVERWRITEPROTOCOL=https # Forces Nextcloud to generate secure links behind Caddy
+
+  grafana:
+    image: grafana/grafana-oss:latest
+    container_name: grafana-monitoring
+    restart: unless-stopped
+    environment:
+      - GF_SERVER_DOMAIN=${NC_DOMAIN}
+      - GF_SERVER_ROOT_URL=%(protocol)s://%(domain)s:%(http_port)s/grafana/
+      - GF_SERVER_SERVE_FROM_SUB_PATH=true
+    volumes:
+      - grafana-storage:/var/lib/grafana
+
+volumes:
+  caddy-data:
+  caddy-config:
+  grafana-storage:
