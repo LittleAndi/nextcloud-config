@@ -70,6 +70,25 @@ Copy-Item .env.example .env
    ```
 6. Browse to `https://<NC_DOMAIN>` and complete the Nextcloud setup wizard.
 
+## Grafana first-time setup
+
+Grafana is served on the `/grafana/` subpath and is reachable only over the tailnet:
+`https://<NC_DOMAIN>/grafana/`.
+
+1. Open `https://<NC_DOMAIN>/grafana/`.
+2. Log in with the default credentials:
+   - **Username:** `admin`
+   - **Password:** `admin`
+3. Grafana immediately prompts you to set a new admin password — do this now, even
+   though the instance is tailnet-only.
+4. (Optional) Add data sources and dashboards under **Connections** / **Dashboards**.
+   All Grafana state lives in the `grafana-storage` volume, so it survives recreates.
+
+> To set the initial admin password declaratively instead, add
+> `GF_SECURITY_ADMIN_PASSWORD=${GF_ADMIN_PASSWORD}` to the `grafana` service's
+> `environment` and put `GF_ADMIN_PASSWORD` in `.env`. This only applies on the **first**
+> startup (before the Grafana DB is created); afterwards, change it in the UI.
+
 ## Everyday operations
 
 ```powershell
