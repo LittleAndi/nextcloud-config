@@ -53,6 +53,15 @@ services:
     volumes:
       # Maps Nextcloud files to <DATA_ROOT>/data
       - ${DATA_ROOT}/data:/var/www/html:Z
+      # Apache log-level drop-in (auto-loaded from conf-enabled). Lowers the error log.
+      - ${DATA_ROOT}/config/apache-logging.conf:/etc/apache2/conf-enabled/zzz-logging.conf:ro
+      # Replacement vhost that filters sync-client noise out of the access log.
+      - ${DATA_ROOT}/config/000-default.conf:/etc/apache2/sites-enabled/000-default.conf:ro
+    logging:
+      driver: "k8s-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       - MYSQL_PASSWORD=${MYSQL_PASSWORD}
       - MYSQL_DATABASE=${MYSQL_DATABASE}
@@ -63,6 +72,10 @@ services:
       - TRUSTED_PROXIES=10.0.0.0/8 # Tells Nextcloud to trust Caddy (Podman networks live in 10.x, not Docker's 172.16/12)
       - OVERWRITEHOST=${NC_DOMAIN} # Forces Nextcloud to use the correct public hostname
       - OVERWRITEPROTOCOL=https # Forces Nextcloud to generate secure links behind Caddy
+
+      - LOG_LEVEL=2 # Only log Nextcloud Warnings (2) or Errors (3)
+      # NOTE: Apache log level is NOT set here — no such env var exists in the image.
+      # It's controlled by the LogLevel directive in config/apache-logging.conf (mounted above).
 
   grafana:
     image: grafana/grafana-oss:latest
