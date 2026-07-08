@@ -7,7 +7,7 @@
 
 {$NC_DOMAIN} {
     # Listen on the embedded Tailscale node's tailnet IP (not just the container interfaces)
-    bind tailscale/{env.TS_HOSTNAME}
+    bind tailscale/{$TS_HOSTNAME}
 
     # Use Tailscale's built-in CA to issue TLS certs for the .ts.net domain
     tls {
