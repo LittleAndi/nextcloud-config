@@ -1,0 +1,35 @@
+# Prometheus scrape config. All targets are reached over the internal compose
+# network by service name; retention (30d) is set via the CLI flag in compose.yaml.
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # Grafana Alloy's own health/metrics.
+  - job_name: alloy
+    static_configs:
+      - targets: ["alloy:12345"]
+
+  # Per-container CPU / memory / disk / network — the bottleneck lens.
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]
+
+  # Host CPU / memory / disk / filesystem.
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  # MariaDB: connections, queries, locks, buffer pool, slow queries.
+  - job_name: mariadb
+    static_configs:
+      - targets: ["mysqld-exporter:9104"]
+
+  # Nextcloud app: users, shares, files, free space, app updates.
+  - job_name: nextcloud
+    static_configs:
+      - targets: ["nextcloud-exporter:9205"]

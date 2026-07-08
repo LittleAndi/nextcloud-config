@@ -1,2 +1,8 @@
+# Secrets & local config — never commit
 .env
+
+# Nextcloud/DB/Tailscale runtime data (if it ever lands under the repo)
+data/
+db/
+tailscale-state/
 logs/

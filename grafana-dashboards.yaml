@@ -1,0 +1,17 @@
+# Grafana dashboard provisioning — loads every *.json under the mounted folder.
+# Re-read on startup, so dashboards survive container recreates. `editable: true`
+# lets you tweak in the UI, but edits are reverted on restart unless you also
+# update the JSON file (the file is the source of truth).
+apiVersion: 1
+
+providers:
+  - name: nextcloud-stack
+    orgId: 1
+    folder: Nextcloud
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/dashboards
+      foldersFromFilesStructure: false

@@ -10,13 +10,21 @@ plugin for TLS + tailnet binding), backed by MariaDB, plus Grafana on a subpath.
 Tailnet client ──HTTPS──> caddy-proxy (Tailscale node "nextcloud")
                               ├── /*         ──> nextcloud-app:80  ──> nextcloud-db:3306
                               └── /grafana/* ──> grafana:3000
+
+Observability (internal compose network only, nothing published to the tailnet):
+  logs     containers' stdout/stderr + nextcloud.log ──Alloy──> Loki (24h) ─┐
+  metrics  cadvisor / node / mariadb / nextcloud exporters ──> Prometheus (30d) ─┤
+                                                                        grafana ◄─┘
 ```
 
 - **caddy-proxy** — Caddy with Tailscale built in. Joins the tailnet as `${TS_HOSTNAME}`,
   fetches TLS certs from Tailscale's CA, and binds to the tailnet IP.
 - **nextcloud-app** — Nextcloud (Apache/PHP).
 - **nextcloud-db** — MariaDB.
-- **grafana** — served from `/grafana/`.
+- **grafana** — served from `/grafana/`; reads Loki (logs) + Prometheus (metrics).
+- **loki** + **alloy** — log store (24h) and collector.
+- **prometheus** + **cadvisor** / **node-exporter** / **mysqld-exporter** / **nextcloud-exporter**
+  — metric store (30d) and exporters.
 
 ## Prerequisites
 
@@ -44,6 +52,9 @@ Copy-Item .env.example .env
 | `MYSQL_DATABASE`      | Database name (`nextcloud`).                                           |
 | `MYSQL_USER`          | Database user (`nextcloud`).                                           |
 | `DATA_ROOT`           | Host path holding `config/`, `data/`, `db/` (e.g. `/mnt/f/nextcloud`). |
+| `MYSQL_EXPORTER_PASSWORD` | Password for the read-only MariaDB `exporter` user (see [Monitoring](#monitoring--logging)). |
+| `NC_EXPORTER_TOKEN`   | Random token for the Nextcloud metrics exporter (see [Monitoring](#monitoring--logging)). |
+| `PODMAN_SOCK`         | Host path to the podman socket, mounted into Alloy for container logs. Rootless: `/run/user/1000/podman/podman.sock`; rootful: `/run/podman/podman.sock`. |
 
 `NC_DOMAIN` and `TS_HOSTNAME` are also consumed by the `Caddyfile` via Caddy's
 `{$VAR}` substitution.
@@ -88,6 +99,161 @@ Grafana is served on the `/grafana/` subpath and is reachable only over the tail
 > `GF_SECURITY_ADMIN_PASSWORD=${GF_ADMIN_PASSWORD}` to the `grafana` service's
 > `environment` and put `GF_ADMIN_PASSWORD` in `.env`. This only applies on the **first**
 > startup (before the Grafana DB is created); afterwards, change it in the UI.
+
+## Monitoring & logging
+
+The stack ships **logs to Loki** (24h retention) and **metrics to Prometheus**
+(30d retention); Grafana reads both. Everything runs over the internal compose
+network — no monitoring port is published to the host or the tailnet. Grafana's
+two datasources are provisioned automatically from `grafana-datasources.yaml`.
+
+**What gets collected**
+
+- **Container console logs** (all services — Caddy, MariaDB, Nextcloud/Apache,
+  Grafana, exporters). Alloy reads them via the podman socket. The
+  `nextcloud:apache` image symlinks Apache's access + error logs to stdout/stderr,
+  so those come through here too.
+- **`nextcloud.log`** — the structured JSON app log, tailed by Alloy and parsed so
+  you can filter by `level` and `app` in Grafana.
+- **Metrics** — per-container CPU/mem/disk/net (cAdvisor), host (node-exporter),
+  MariaDB (mysqld-exporter), and Nextcloud app stats (nextcloud-exporter).
+
+### Config files
+
+These live in `${DATA_ROOT}/config/` alongside the `Caddyfile` (copy them there
+from the repo, same as the other config files):
+
+| File                        | Used by      |
+| --------------------------- | ------------ |
+| `loki-config.yaml`          | loki         |
+| `config.alloy`              | alloy        |
+| `prometheus.yml`            | prometheus   |
+| `grafana-datasources.yaml`  | grafana      |
+| `grafana-dashboards.yaml`   | grafana (dashboard provider config) |
+| `dashboards/*.json`         | grafana (the dashboards themselves)  |
+
+### One-time setup
+
+Most of this is automated by two one-shot init services (`db-init`, `nc-init`)
+that run on `up` and exit. You only do two things by hand: fill in `.env` and
+enable the podman socket (a host-level thing compose can't do for you).
+
+**1. `.env`** — add the three monitoring variables (see the table above):
+
+```dotenv
+MYSQL_EXPORTER_PASSWORD=<random password>   # e.g. openssl rand -base64 24
+NC_EXPORTER_TOKEN=<random token>            # e.g. openssl rand -hex 32
+PODMAN_SOCK=/run/user/1000/podman/podman.sock   # rootless; use /run/podman/podman.sock if rootful
+```
+
+> Avoid `'` and `"` in `MYSQL_EXPORTER_PASSWORD` — it's injected into SQL by `db-init`.
+
+**2. Enable the podman socket** (so Alloy can read container logs). Rootless:
+
+```bash
+systemctl --user enable --now podman.socket
+systemctl --user status podman.socket        # confirm it's active
+```
+
+> If your WSL distro isn't running systemd (`systemctl` errors), enable systemd in
+> `/etc/wsl.conf` (`[boot]\nsystemd=true`) and `wsl --shutdown`, or run the socket
+> manually with `podman system service --time=0 unix://$PODMAN_SOCK &`.
+
+**3. Bring it up** — the init services do the rest automatically:
+
+```powershell
+podman compose up -d
+```
+
+On startup:
+
+- **`db-init`** waits for MariaDB to accept connections, then creates/refreshes
+  the read-only `exporter` DB user from `MYSQL_EXPORTER_PASSWORD` (idempotent).
+- **`nc-init`** waits for Nextcloud to report installed, ensures `nextcloud.log`
+  exists (so Alloy tails a file, not an auto-created dir), enables `serverinfo`,
+  and sets its token from `NC_EXPORTER_TOKEN` (idempotent). It runs `occ` as
+  uid 1000 — the `config.php` owner on the drvfs mount.
+
+> **Fresh install:** if you haven't finished the Nextcloud setup wizard yet,
+> `nc-init` can't set the token (no install to configure). It exits cleanly with
+> a note; just re-run `podman compose up -d nc-init` once the wizard is done.
+
+> **Requires a compose provider that supports `depends_on` conditions**
+> (`service_healthy` / `service_completed_successfully`) — modern `podman compose`
+> (docker-compose v2 provider, or podman-compose ≥ 1.0.6). If yours doesn't, the
+> equivalent manual commands are in [Re-running the init steps manually](#re-running-the-init-steps-manually).
+
+**4. Verify:**
+
+```powershell
+podman logs nextcloud-db-init         # should end "exporter'@'%' ready."
+podman logs nextcloud-app-init        # should end "serverinfo token set..."
+# Prometheus scrape health — every target should be "up":
+#   https://<NC_DOMAIN>/grafana/  ->  Explore -> Prometheus -> `up`
+# Logs flowing — pick a container:
+#   Explore -> Loki -> {container="nextcloud-app"}
+```
+
+### Re-running the init steps manually
+
+The init containers are just running these; use them if your compose provider
+doesn't support `depends_on` conditions, or to fix things without a full `up`:
+
+```powershell
+# DB exporter user (equivalent of db-init). Use your MYSQL_EXPORTER_PASSWORD:
+podman exec -i nextcloud-db sh -c 'exec mariadb -u root -p"$MYSQL_ROOT_PASSWORD"' <<'SQL'
+CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '<MYSQL_EXPORTER_PASSWORD>' WITH MAX_USER_CONNECTIONS 3;
+ALTER USER 'exporter'@'%' IDENTIFIED BY '<MYSQL_EXPORTER_PASSWORD>';
+GRANT PROCESS, REPLICATION CLIENT, SLAVE MONITOR, SELECT ON *.* TO 'exporter'@'%';
+FLUSH PRIVILEGES;
+SQL
+
+# Nextcloud serverinfo token (equivalent of nc-init). Use your NC_EXPORTER_TOKEN:
+podman exec --user 1000 nextcloud-app php occ config:app:set serverinfo token --value "<NC_EXPORTER_TOKEN>"
+podman exec --user 1000 nextcloud-app sh -c 'touch /var/www/html/nextcloud.log'
+```
+
+Or just re-run a single init service: `podman compose up -d db-init nc-init`.
+
+### Dashboards
+
+Five dashboards are **provisioned automatically** (Grafana → Dashboards →
+**Nextcloud** folder) — no manual import, and they survive recreates because the
+JSON files are the source of truth:
+
+| Dashboard              | UID             | Shows                                                        |
+| ---------------------- | --------------- | ----------------------------------------------------------- |
+| Containers (cAdvisor)  | `nc-containers` | Per-container CPU / memory / network / disk — bottleneck lens |
+| Host (node-exporter)   | `nc-host`       | Host CPU, memory, load, disk I/O, filesystem usage           |
+| MariaDB                | `nc-mariadb`    | Connections, query & slow-query rate, InnoDB buffer pool     |
+| Nextcloud (app)        | `nc-nextcloud`  | Users, active users, files, shares, free space, app updates  |
+| Logs (Loki)            | `nc-logs`       | Log volume by container, Nextcloud errors, live log tail     |
+
+You can edit them in the UI, but changes revert on restart unless you also update
+the JSON in `dashboards/` (edit → dashboard **Settings → JSON Model** → copy back
+into the file). To tweak a panel permanently, change the JSON.
+
+> The dashboards reference the datasources by fixed UID (`prometheus`, `loki`,
+> set in `grafana-datasources.yaml`) — keep those UIDs stable or the panels break.
+
+### Retention & tuning
+
+- **Logs = 24h**: `retention_period` in `loki-config.yaml` (compactor enforces it).
+- **Metrics = 30d**: `--storage.tsdb.retention.time=30d` on the `prometheus`
+  service in `compose.yaml`. Bump it for longer bottleneck/capacity history.
+- Images are pinned to `:latest` to match the existing `grafana-oss` line; pin to
+  explicit versions before this leaves "works on my box" territory.
+
+### Troubleshooting monitoring
+
+| Symptom                                                    | Likely cause / fix                                                                                                   |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Loki target/logs empty, Alloy restarting                  | Podman socket not reachable. Check `PODMAN_SOCK` path and that `podman.socket` is active (step 2).                    |
+| Alloy created a **directory** named `nextcloud.log`       | The file didn't exist at first `up`. Remove the dir, `touch` the file (step 5), `podman compose up -d alloy`.        |
+| `mariadb` target down, `Access denied for 'exporter'`     | DB user missing or password mismatch. Re-run step 3; ensure it matches `MYSQL_EXPORTER_PASSWORD`.                     |
+| `nextcloud` target down, 401/403                          | Token mismatch. Re-run step 4 so `serverinfo token` equals `NC_EXPORTER_TOKEN`.                                       |
+| `nextcloud` target error about trusted domain             | Add `'nextcloud-app'` to `trusted_domains` in `config.php`, or the exporter can't reach the app by service name.      |
+| `cadvisor` metrics sparse under rootless podman           | Known rootless limitation; node/mariadb/nextcloud exporters still cover the important numbers.                        |
 
 ## Everyday operations
 

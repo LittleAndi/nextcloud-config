@@ -1,0 +1,79 @@
+// Grafana Alloy — log collector.
+// 1) All container console logs (stdout/stderr) via the podman socket.
+// 2) The structured Nextcloud app log (nextcloud.log, JSON) tailed as a file.
+// Both are shipped to Loki.
+
+logging {
+  level  = "warn"
+  format = "logfmt"
+}
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+// ============================ CONTAINER CONSOLE LOGS ==========================
+// Discover every running container from the podman socket. This captures Caddy,
+// MariaDB, Nextcloud/Apache (the image symlinks Apache access+error logs to
+// stdout/stderr), Grafana, and the exporters — all in one place.
+discovery.docker "podman" {
+  host = "unix:///var/run/podman/podman.sock"
+}
+
+discovery.relabel "podman" {
+  targets = discovery.docker.podman.targets
+
+  // Clean container name ("/caddy-proxy" -> "caddy-proxy") into a `container` label.
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/?(.*)"
+    target_label  = "container"
+  }
+  // Keep stdout vs stderr distinguishable.
+  rule {
+    source_labels = ["__meta_docker_container_log_stream"]
+    target_label  = "stream"
+  }
+}
+
+loki.source.docker "podman" {
+  host       = "unix:///var/run/podman/podman.sock"
+  targets    = discovery.relabel.podman.output
+  labels     = { job = "podman" }
+  forward_to = [loki.write.default.receiver]
+}
+
+// ============================ NEXTCLOUD APP LOG ==============================
+// nextcloud.log is JSON, one object per line. Parse a few fields into labels so
+// you can filter by level/app in Grafana; the full line is kept as the log body.
+local.file_match "nextcloud" {
+  path_targets = [{
+    __path__  = "/logs/nextcloud.log",
+    job       = "nextcloud",
+    container = "nextcloud-app",
+  }]
+}
+
+loki.source.file "nextcloud" {
+  targets    = local.file_match.nextcloud.targets
+  forward_to = [loki.process.nextcloud.receiver]
+}
+
+loki.process "nextcloud" {
+  stage.json {
+    expressions = {
+      level = "level",
+      app   = "app",
+    }
+  }
+  // Nextcloud level is numeric: 0=DEBUG 1=INFO 2=WARN 3=ERROR 4=FATAL.
+  stage.labels {
+    values = {
+      level = "",
+      app   = "",
+    }
+  }
+  forward_to = [loki.write.default.receiver]
+}

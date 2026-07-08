@@ -40,6 +40,41 @@ services:
       - MYSQL_DATABASE=${MYSQL_DATABASE}
       - MYSQL_USER=${MYSQL_USER}
 
+  # --- ONE-SHOT: CREATE THE READ-ONLY 'exporter' DB USER ---
+  # Waits for MariaDB to accept connections (self-contained retry loop — no
+  # healthcheck to gate on), creates the user, then exits. Idempotent (safe to
+  # re-run). Uses the mariadb image already in the stack (no extra pull).
+  db-init:
+    image: mariadb:11.4
+    container_name: nextcloud-db-init
+    restart: "no"
+    depends_on:
+      nextcloud-db:
+        condition: service_started
+    environment:
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD}
+      - MYSQL_EXPORTER_PASSWORD=${MYSQL_EXPORTER_PASSWORD}
+    entrypoint: ["/bin/sh", "-c"]
+    # $$ escapes compose interpolation so the shell sees the env vars at runtime.
+    command:
+      - |
+        set -e
+        echo "Waiting for MariaDB to accept connections..."
+        i=0
+        until mariadb -h nextcloud-db -uroot -p"$$MYSQL_ROOT_PASSWORD" -e "SELECT 1" >/dev/null 2>&1; do
+          i=$$((i+1))
+          if [ $$i -ge 60 ]; then echo "MariaDB unreachable after 5 min; giving up."; exit 1; fi
+          sleep 5
+        done
+        echo "Creating/refreshing the read-only 'exporter' MariaDB user..."
+        mariadb -h nextcloud-db -uroot -p"$$MYSQL_ROOT_PASSWORD" <<SQL
+        CREATE USER IF NOT EXISTS 'exporter'@'%' IDENTIFIED BY '$$MYSQL_EXPORTER_PASSWORD' WITH MAX_USER_CONNECTIONS 3;
+        ALTER USER 'exporter'@'%' IDENTIFIED BY '$$MYSQL_EXPORTER_PASSWORD';
+        GRANT PROCESS, REPLICATION CLIENT, SLAVE MONITOR, SELECT ON *.* TO 'exporter'@'%';
+        FLUSH PRIVILEGES;
+        SQL
+        echo "Done: 'exporter'@'%' ready."
+
   # --- APPLICATION LAYER: NEXTCLOUD ---
   nextcloud-app:
     image: nextcloud:34-apache
@@ -77,6 +112,43 @@ services:
       # NOTE: Apache log level is NOT set here — no such env var exists in the image.
       # It's controlled by the LogLevel directive in config/apache-logging.conf (mounted above).
 
+  # --- ONE-SHOT: SET THE NEXTCLOUD EXPORTER TOKEN ---
+  # Runs occ as uid 1000 (the config.php owner on drvfs), waits for the install to
+  # be ready, ensures nextcloud.log exists, and sets the serverinfo token to
+  # NC_EXPORTER_TOKEN. Idempotent; re-runs harmlessly on every `up`.
+  nc-init:
+    image: nextcloud:34-apache
+    container_name: nextcloud-app-init
+    restart: "no"
+    user: "1000:1000"
+    depends_on:
+      nextcloud-app:
+        condition: service_started
+    volumes:
+      - ${DATA_ROOT}/data:/var/www/html:Z
+    environment:
+      - NC_EXPORTER_TOKEN=${NC_EXPORTER_TOKEN}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        cd /var/www/html
+        echo "Waiting for Nextcloud to report installed..."
+        i=0
+        while [ $$i -lt 60 ]; do
+          if php occ status 2>/dev/null | grep -q 'installed: true'; then break; fi
+          i=$$((i+1)); echo "  ...not ready yet ($$i)"; sleep 5
+        done
+        if ! php occ status 2>/dev/null | grep -q 'installed: true'; then
+          echo "Nextcloud not installed yet. Finish the setup wizard, then:"
+          echo "  podman compose up -d nc-init"
+          exit 0
+        fi
+        # Ensure the app log exists so Alloy tails a file (not an auto-created dir).
+        touch /var/www/html/nextcloud.log || true
+        php occ app:enable serverinfo || true
+        php occ config:app:set serverinfo token --value "$$NC_EXPORTER_TOKEN"
+        echo "Done: serverinfo token set from NC_EXPORTER_TOKEN."
+
   grafana:
     image: grafana/grafana-oss:latest
     container_name: grafana-monitoring
@@ -87,8 +159,144 @@ services:
       - GF_SERVER_SERVE_FROM_SUB_PATH=true
     volumes:
       - grafana-storage:/var/lib/grafana
+      # Auto-wire Loki + Prometheus as datasources on startup (idempotent).
+      - ${DATA_ROOT}/config/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
+      # Provisioned dashboards: provider config + the dashboard JSON directory.
+      # Both are re-read on startup, so they survive recreates.
+      - ${DATA_ROOT}/config/grafana-dashboards.yaml:/etc/grafana/provisioning/dashboards/dashboards.yaml:ro
+      - ${DATA_ROOT}/config/dashboards:/etc/grafana/dashboards:ro
+    depends_on:
+      - loki
+      - prometheus
+
+  # ======================= OBSERVABILITY STACK =======================
+  # Logs:    containers' stdout/stderr + nextcloud.log  --Alloy-->  Loki (24h)
+  # Metrics: cAdvisor / node / mariadb / nextcloud     --Prom-->   Prometheus (30d)
+  # Grafana (above) reads both. Nothing here is published to the host/tailnet;
+  # everything talks over the internal compose network only.
+
+  # --- LOG STORE: LOKI (24h retention, set in loki-config.yaml) ---
+  loki:
+    image: grafana/loki:latest
+    container_name: loki
+    restart: unless-stopped
+    command: -config.file=/etc/loki/config.yaml
+    volumes:
+      - ${DATA_ROOT}/config/loki-config.yaml:/etc/loki/config.yaml:ro
+      - loki-data:/loki
+
+  # --- LOG COLLECTOR: GRAFANA ALLOY ---
+  # Reads every container's console log via the podman socket, and tails the
+  # structured nextcloud.log file. Ships both to Loki.
+  alloy:
+    image: grafana/alloy:latest
+    container_name: alloy
+    restart: unless-stopped
+    command:
+      - run
+      - /etc/alloy/config.alloy
+      - --storage.path=/var/lib/alloy/data
+      - --server.http.listen-addr=0.0.0.0:12345
+    volumes:
+      - ${DATA_ROOT}/config/config.alloy:/etc/alloy/config.alloy:ro
+      - alloy-data:/var/lib/alloy/data
+      # Podman socket -> container console logs. Path differs rootless vs rootful;
+      # set PODMAN_SOCK in .env. Requires the socket service to be running:
+      #   systemctl --user enable --now podman.socket   (rootless)
+      - ${PODMAN_SOCK}:/var/run/podman/podman.sock:ro
+      # Structured Nextcloud app log (JSON). touch this file before first `up`
+      # if it doesn't exist yet, or podman will create a directory in its place.
+      - ${DATA_ROOT}/data/nextcloud.log:/logs/nextcloud.log:ro
+    depends_on:
+      loki:
+        condition: service_started
+      # Wait for nc-init to touch nextcloud.log first, so the bind mount above
+      # resolves to a file rather than an auto-created directory.
+      nc-init:
+        condition: service_completed_successfully
+
+  # --- METRIC STORE: PROMETHEUS (30d retention) ---
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --web.enable-lifecycle
+    volumes:
+      - ${DATA_ROOT}/config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+
+  # --- CONTAINER METRICS: cADVISOR (per-container CPU/mem/disk/net) ---
+  # The main lens for spotting which container is the bottleneck.
+  # NOTE (WSL/rootless): cAdvisor wants host cgroup/sys access; privileged +
+  # the mounts below cover cgroup v2. If some metrics are missing under rootless
+  # podman it's a known limitation — node + mariadb + nextcloud exporters still
+  # give you the important numbers.
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    container_name: cadvisor
+    restart: unless-stopped
+    privileged: true
+    devices:
+      - /dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/containers:/var/lib/containers:ro
+
+  # --- HOST METRICS: NODE EXPORTER ---
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: node-exporter
+    restart: unless-stopped
+    command:
+      - --path.rootfs=/host
+    pid: host
+    volumes:
+      - /:/host:ro,rslave
+
+  # --- DATABASE METRICS: MYSQLD EXPORTER ---
+  # Auth: username/address via flags, password via env (no secret in any file).
+  # Needs an 'exporter' user in MariaDB -- see README "DB monitoring user".
+  mysqld-exporter:
+    image: prom/mysqld-exporter:latest
+    container_name: mysqld-exporter
+    restart: unless-stopped
+    command:
+      - --mysqld.address=nextcloud-db:3306
+      - --mysqld.username=exporter
+    environment:
+      - MYSQLD_EXPORTER_PASSWORD=${MYSQL_EXPORTER_PASSWORD}
+    depends_on:
+      nextcloud-db:
+        condition: service_started
+      db-init:
+        condition: service_completed_successfully
+
+  # --- APP METRICS: NEXTCLOUD EXPORTER ---
+  # Token auth against serverinfo -- see README "Nextcloud exporter token".
+  nextcloud-exporter:
+    image: ghcr.io/xperimental/nextcloud-exporter:latest
+    container_name: nextcloud-exporter
+    restart: unless-stopped
+    environment:
+      - NEXTCLOUD_SERVER=http://nextcloud-app:80
+      - NEXTCLOUD_AUTH_TOKEN=${NC_EXPORTER_TOKEN}
+      - NEXTCLOUD_TLS_SKIP_VERIFY=true
+    depends_on:
+      nextcloud-app:
+        condition: service_started
+      nc-init:
+        condition: service_completed_successfully
 
 volumes:
   caddy-data:
   caddy-config:
   grafana-storage:
+  loki-data:
+  prometheus-data:
+  alloy-data:
